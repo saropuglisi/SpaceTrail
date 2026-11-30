@@ -204,7 +204,7 @@ struct FileBrowserView: View {
             Text("Enter an extension such as .heic or .tar.gz.")
         }
         .sheet(item: $deletion) { selection in
-            ConfirmDeletionView(entries: selection.entries) {
+            ConfirmDeletionView(entries: selection.entries, previewSource: model.previewURL(for:)) {
                 deletion = nil
                 Task { await model.remove(selection.entries, by: .permanent) }
             }
@@ -927,8 +927,8 @@ struct FileBrowserView: View {
                     Label("Move to Trash", systemImage: "trash")
                 }
                 .fixedSize()
-                .disabled(!model.canRemove(entries, by: .trash) || searchFocused)
-                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(!model.canRemove(entries, by: .trash))
+                .keyboardShortcut(searchFocused ? nil : KeyboardShortcut(.delete, modifiers: .command))
                 .help("Move selected files to Trash (⌘⌫)")
                 let allowed = model.canRemove(entries, by: .permanent)
                 Button(role: .destructive) { confirmDeletion(model.selectedEntries) } label: {
@@ -936,9 +936,9 @@ struct FileBrowserView: View {
                 }
                 .fixedSize()
                 .accessibilityLabel("Delete Permanently")
-                .disabled(!allowed || searchFocused)
-                .keyboardShortcut(.delete, modifiers: [.command, .option])
-                .help(allowed ? "Delete permanently (⌥⌘⌫)" : "Select files or links in an accessible location.")
+                .disabled(!allowed)
+                .keyboardShortcut(searchFocused ? nil : KeyboardShortcut(.delete, modifiers: [.command, .option]))
+                .help(allowed ? "Delete permanently (⌥⌘⌫)" : "Select files or links to delete permanently.")
             }
             if model.page > 0 || model.hasMore {
                 Button { model.page -= 1; model.selection.removeAll() } label: {

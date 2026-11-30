@@ -9,7 +9,7 @@
 
 ## See It in Action
 
-In **Storage**, switch **Recent Growth** from Files to Folders to see where files added space. Select a folder to browse it in SpaceTrail.
+In **Storage**, the history chart summarizes how much used space changed over the selected period. Switch **Recent Growth** from Files to Folders to see where files added space. **Show Files** reveals up to five files that contributed most to a folder’s growth. Select the folder name to browse it in SpaceTrail.
 
 <img src="docs/media/macos-storage.gif" alt="SpaceTrail on macOS switches Recent Growth from individual files to folder totals and opens the Studio folder" width="1088">
 
@@ -43,7 +43,7 @@ The size filter uses **On Disk**. A sparse file can have a large logical size an
 
 </details>
 
-On macOS, Files, Folders, and Search offer list, compact, and grid views. Search supports custom extensions and similar names. The Map context menu can show a folder in Finder or move eligible personal items to the Trash. SpaceTrail verifies an item’s identity before removal and asks for confirmation before permanent deletion. System paths, standard home folders, and app bundles are protected.
+On macOS, Files, Folders, and Search offer list, compact, and grid views. Search supports custom extensions and similar names. The Map context menu can show a folder in Finder or move eligible personal items to the Trash. **Show in Trash** selects the items you just moved. The permanent deletion confirmation shows the space allocated to each file and offers Quick Look for accessible files. SpaceTrail verifies an item’s identity before removal. System paths, standard home folders, and app bundles are protected.
 
 <details>
 <summary>macOS shortcuts and previews</summary>

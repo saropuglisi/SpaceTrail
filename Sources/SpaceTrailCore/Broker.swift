@@ -100,6 +100,10 @@ public final class StorageBroker {
             guard let paths = notification.userInfo?["paths"] as? [String] else { return }
             self?.worker.async { [weak self] in self?.verifyIndexedPaths(paths.prefix(150)) }
         })
+        observers.append(center.addObserver(forName: IndexedFileRemoval.notification, object: support.path, queue: nil) {
+            [weak self] _ in
+            self?.worker.async { [weak self] in self?.applyRecordedRemovals() }
+        })
         observers.append(center.addObserver(forName: SpaceTrailPaths.accessNotification, object: support.path, queue: nil) {
             _ in exit(EXIT_SUCCESS)
         })
@@ -237,6 +241,7 @@ public final class StorageBroker {
         }
         scanTotal = 0
         try apply(events.drain())
+        applyRecordedRemovals()
         try scheduleRepairs()
         try index.db.transaction("BEGIN IMMEDIATE") {
             if try index.metadata("footprintSeeded") != "1" {
@@ -273,6 +278,47 @@ public final class StorageBroker {
             }
             try apply(batch)
         } catch { fail(error) }
+    }
+
+    private func applyRecordedRemovals() {
+        guard scanner != nil else { return }
+        let manager = FileManager.default
+        let directory = IndexedFileRemoval.directory(in: support)
+        guard manager.fileExists(atPath: directory.path) else { return }
+        do {
+            let files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
+                                                       options: .skipsHiddenFiles)
+            let decoder = JSONDecoder()
+            for file in files where file.pathExtension == "json" {
+                do {
+                    let removals = try decoder.decode([IndexedFileRemoval].self, from: Data(contentsOf: file))
+                    try index.db.transaction("BEGIN IMMEDIATE") {
+                        var changed = false
+                        for removal in removals {
+                            guard let entry = try index.entry(removal.key), removal.matches(entry) else { continue }
+                            if access.includes(entry.id) {
+                                if try scanner.refresh(entry.id) { changed = true }
+                            } else {
+                                // The foreground action verified this exact file. Update its saved row without opening the folder.
+                                try scanner.forget(entry.id, previous: entry)
+                                changed = true
+                            }
+                        }
+                        if changed { try saveRevision(sample: false) }
+                    }
+                    try manager.removeItem(at: file)
+                } catch is DecodingError {
+                    try? manager.moveItem(at: file, to: file.appendingPathExtension("invalid"))
+                    logger.notice("Skipped an unreadable file removal record")
+                } catch {
+                    logger.notice("File removal update deferred · \(error.localizedDescription, privacy: .private)")
+                }
+            }
+            try scheduleRepairs()
+            try wakeFootprints()
+        } catch {
+            logger.notice("File removal update deferred · \(error.localizedDescription, privacy: .private)")
+        }
     }
 
     private func apply(_ batch: EventBatch) throws {
@@ -412,6 +458,7 @@ public final class StorageBroker {
     private func maintenance(manual: Bool) {
         guard scanner != nil else { return }
         restartIfAccessChanged()
+        applyRecordedRemovals()
         if !manual && ProcessInfo.processInfo.isLowPowerModeEnabled {
             do {
                 try index.db.transaction("BEGIN IMMEDIATE") { try saveRevision(sample: true, touchedFiles: false) }

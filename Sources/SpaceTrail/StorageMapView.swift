@@ -416,7 +416,7 @@ struct StorageMapView: View {
             Button("Show in Finder") { model.reveal([item.entry]) }
         }
         Button("Copy Path") { copyEntryPath(item.entry) }
-        if FileDeletion.canMoveToTrash(item.entry, access: .complete) {
+        if FileDeletion.canMoveToTrash(item.entry) {
             let source = RemovalSource.map(model.mapFolder)
             Divider()
             Button("Move to Trash", role: .destructive) {

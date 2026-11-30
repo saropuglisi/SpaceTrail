@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize, Serializer};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -286,6 +287,7 @@ pub struct FolderGrowth {
     #[serde(flatten)]
     pub entry: Entry,
     pub growing_files: i64,
+    pub contributors: Vec<Entry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -490,6 +492,7 @@ impl Reader {
         let predicate = conditions.join(" AND ");
         let mut recent = Vec::new();
         let mut recent_folders = Vec::new();
+        let mut contributors = HashMap::<i64, Vec<Entry>>::new();
         let mut growth = self.db.prepare(&format!(
             "WITH changes AS (
                 SELECT entry,sum(bytes) AS delta FROM growth WHERE hour>=? GROUP BY entry HAVING sum(bytes)>0
@@ -502,25 +505,36 @@ impl Reader {
              ), largest_folders AS (
                 SELECT parent AS id,SUM(delta) AS delta,MAX(estimate) AS estimate,COUNT(*) AS growing_files
                 FROM matched GROUP BY parent ORDER BY delta DESC,id DESC LIMIT 8
+             ), folder_files AS (
+                SELECT id,delta,estimate,ROW_NUMBER() OVER (PARTITION BY parent ORDER BY delta DESC,id DESC) AS position
+                FROM matched WHERE parent IN (SELECT id FROM largest_folders)
              ), ranked AS (
-                SELECT * FROM largest_files UNION ALL SELECT * FROM largest_folders
+                SELECT id,delta,estimate,growing_files,0 AS contributor FROM largest_files
+                UNION ALL SELECT id,delta,estimate,growing_files,0 FROM largest_folders
+                UNION ALL SELECT id,delta,estimate,NULL,1 FROM folder_files WHERE position<=5
              )
              SELECT e.id,e.name,e.directory,e.logical,e.allocated,e.files,r.estimate,e.modified,
-                    p.directory,r.delta,e.parent,r.growing_files
+                    p.directory,r.delta,e.parent,r.growing_files,r.contributor
              FROM ranked r JOIN entries e ON e.id=r.id LEFT JOIN entries p ON p.id=e.parent
              ORDER BY r.delta DESC,e.id DESC",
         ))?;
         let mut rows = growth.query(params_from_iter(args))?;
         while let Some(row) = rows.next()? {
             let entry = read_entry(row)?;
-            if let Some(growing_files) = row.get(11)? {
+            if row.get::<_, bool>(12)? {
+                contributors.entry(row.get(10)?).or_default().push(entry);
+            } else if let Some(growing_files) = row.get(11)? {
                 recent_folders.push(FolderGrowth {
                     entry,
                     growing_files,
+                    contributors: Vec::new(),
                 });
             } else {
                 recent.push(entry);
             }
+        }
+        for folder in &mut recent_folders {
+            folder.contributors = contributors.remove(&folder.entry.id).unwrap_or_default();
         }
         Ok(Storage {
             history,
@@ -683,6 +697,24 @@ mod tests {
             })
             .collect();
         assert_eq!(totals, vec![(3, 6144, 1, true), (2, 5120, 10, false)]);
+        let contributors: Vec<Vec<_>> = storage
+            .recent_folders
+            .iter()
+            .map(|folder| {
+                folder
+                    .contributors
+                    .iter()
+                    .map(|file| (file.id, file.growth))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            contributors,
+            vec![
+                vec![(14, 6144)],
+                vec![(13, 512), (12, 512), (11, 512), (10, 512), (9, 512)]
+            ]
+        );
     }
 
     #[cfg(windows)]
@@ -738,5 +770,6 @@ mod tests {
         );
         assert_eq!(storage.recent_folders.len(), 1);
         assert_eq!(storage.recent_folders[0].entry.id, 4);
+        assert_eq!(storage.recent_folders[0].contributors[0].id, 7);
     }
 }

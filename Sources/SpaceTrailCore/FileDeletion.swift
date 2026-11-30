@@ -1,9 +1,35 @@
 import Darwin
 import Foundation
 
+struct IndexedFileRemoval: Codable {
+    let key: EntryKey
+    let inode: Int64
+    let created: Date
+    let modified: Date
+
+    init(_ entry: StorageEntry) {
+        key = entry.id
+        inode = entry.inode
+        created = entry.created
+        modified = entry.modified
+    }
+
+    func matches(_ entry: StorageEntry) -> Bool {
+        FileDeletion.canRemove(entry) && key == entry.id && inode == entry.inode &&
+            created == entry.created && modified == entry.modified
+    }
+
+    static let notification = Notification.Name("io.spacetrail.files-removed")
+
+    static func directory(in support: URL) -> URL {
+        support.appendingPathComponent("removed-files", isDirectory: true)
+    }
+}
+
 public enum FileDeletion {
     public enum Failure: LocalizedError {
         case unavailable
+        case locked
         case changed
         case missing
         case system(Int32)
@@ -11,10 +37,11 @@ public enum FileDeletion {
         public var errorDescription: String? {
             switch self {
             case .unavailable: return "This item is in a protected location."
+            case .locked: return "This item is locked. In Finder, open Get Info and clear Locked."
             case .changed: return "This item has changed. Select it again after the index updates."
             case .missing: return "This item has already been removed."
             case .system(let code) where code == EPERM || code == EACCES:
-                return "macOS prevents removal of this item."
+                return "macOS denied permission to remove this item. Check access to its folder in Finder or System Settings."
             case .system(let code): return String(cString: strerror(code))
             }
         }
@@ -49,24 +76,24 @@ public enum FileDeletion {
         return protectedPaths.contains(where: { isWithin(path, $0) })
     }
 
-    public static func canRemove(_ entry: StorageEntry, access: DiskAccess) -> Bool {
+    public static func canRemove(_ entry: StorageEntry) -> Bool {
         entry.parent != nil && (entry.kind == .file || entry.kind == .symbolicLink)
-            && !isProtected(entry.id) && access.includes(entry.id)
+            && !isProtected(entry.id)
     }
 
-    public static func canMoveToTrash(_ entry: StorageEntry, access: DiskAccess) -> Bool {
+    public static func canMoveToTrash(_ entry: StorageEntry) -> Bool {
         guard let home = SpaceTrailPaths.personalFolder, entry.parent != nil,
               !isWithin(entry.id.path.lowercased(), childPath(home.path, ".Trash").lowercased()) else { return false }
-        guard entry.isFolder else { return canRemove(entry, access: access) }
-        guard !isProtected(entry.id), access.includes(entry.id),
+        guard entry.isFolder else { return canRemove(entry) }
+        guard !isProtected(entry.id),
               entry.parent != home.path || !standardHomeFolders.contains(entry.name.lowercased()) else { return false }
         let path = SpaceTrailPaths.identityPath(entry.id.path).lowercased()
         return !protectedPaths.contains(where: { isWithin($0.lowercased(), path) })
     }
 
     @discardableResult
-    public static func moveToTrash(_ entry: StorageEntry, access: DiskAccess) throws -> URL? {
-        guard canMoveToTrash(entry, access: access) else { throw Failure.unavailable }
+    public static func moveToTrash(_ entry: StorageEntry) throws -> URL? {
+        guard canMoveToTrash(entry) else { throw Failure.unavailable }
         return try withVerifiedItem(entry) { _, _, verified in
             // Foundation resolves the path again. Check the file at that path before moving it.
             let url = URL(fileURLWithPath: entry.id.path)
@@ -81,16 +108,33 @@ public enum FileDeletion {
     }
 
     public static func isCurrent(_ entry: StorageEntry, access: DiskAccess) -> Bool {
-        guard canRemove(entry, access: access) || canMoveToTrash(entry, access: access) else { return false }
+        // Automatic checks follow the scan policy to avoid permission prompts.
+        guard access.includes(entry.id), canRemove(entry) || canMoveToTrash(entry) else { return false }
         return (try? withVerifiedItem(entry) { _, _, _ in true }) ?? false
     }
 
-    /// Remove only the indexed file or link, without following a parent that was replaced by a link.
-    public static func remove(_ entry: StorageEntry, access: DiskAccess) throws {
-        guard canRemove(entry, access: access) else { throw Failure.unavailable }
-        try withVerifiedItem(entry) { directory, name, _ in
+    /// Remove the verified item and return the maximum file allocation the unlink can release.
+    @discardableResult
+    public static func remove(_ entry: StorageEntry) throws -> Int64 {
+        guard canRemove(entry) else { throw Failure.unavailable }
+        return try withVerifiedItem(entry) { directory, name, info in
             guard unlinkat(directory, name, 0) == 0 else { throw failure(errno) }
+            return info.st_nlink == 1 ? max(0, info.st_blocks) * 512 : 0
         }
+    }
+
+    /// Report files the foreground app verified as removed so the broker can update saved rows.
+    public static func recordRemovals(_ entries: [StorageEntry], in support: URL) throws {
+        let removed = entries.filter(canRemove).map(IndexedFileRemoval.init)
+        guard !removed.isEmpty else { return }
+        let directory = IndexedFileRemoval.directory(in: support)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let record = directory.appendingPathComponent(UUID().uuidString + ".json")
+        try JSONEncoder().encode(removed).write(to: record, options: .atomic)
+        DistributedNotificationCenter.default().postNotificationName(
+            IndexedFileRemoval.notification, object: support.path, userInfo: nil, deliverImmediately: true
+        )
     }
 
     private static func withVerifiedItem<T>(_ entry: StorageEntry,
@@ -119,8 +163,9 @@ public enum FileDeletion {
         var info = stat()
         guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure(errno) }
         guard info.st_dev == volume.st_dev, matches(info, entry) else { throw Failure.changed }
-        let protectedFlags = UInt32(SF_RESTRICTED | SF_NOUNLINK | SF_IMMUTABLE | UF_IMMUTABLE)
+        let protectedFlags = UInt32(SF_RESTRICTED | SF_NOUNLINK | SF_IMMUTABLE)
         guard info.st_uid == geteuid(), info.st_flags & protectedFlags == 0 else { throw Failure.unavailable }
+        guard info.st_flags & UInt32(UF_IMMUTABLE) == 0 else { throw Failure.locked }
         var parent = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(directory, F_GETPATH, &parent) == 0 else { throw failure(errno) }
         guard let expectedParent = parentPath(entry.id.path),

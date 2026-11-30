@@ -49,6 +49,7 @@ const numbers = new Intl.NumberFormat("en");
 const date = new Intl.DateTimeFormat("en", {month: "short", day: "numeric", year: "numeric"});
 const chartDate = new Intl.DateTimeFormat("en", {month: "short", day: "numeric"});
 const chartTime = new Intl.DateTimeFormat("en", {hour: "numeric", minute: "2-digit"});
+const chartDateTime = new Intl.DateTimeFormat("en", {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
 const mapColors = ["#303c5b", "#3c4b77", "#4b5087", "#5c4b8f", "#6c4993", "#82509a"];
 
 const freshView = (section) => ({
@@ -68,6 +69,7 @@ let previewToken = 0;
 let previewEntry = null;
 let previewTrigger = null;
 let groupsRecentGrowthByFolder = false;
+let expandedGrowthFolder = null;
 let lastHistoryShortcut = -Infinity;
 
 function node(tag, classes, content) {
@@ -347,13 +349,13 @@ function renderOverview(screen) {
   const select = node("select");
   select.id = "history-picker";
   select.setAttribute("aria-label", "Drive history");
-  select.addEventListener("change", () => updateView({history_drive: select.value}, true));
+  select.addEventListener("change", () => updateView({history_drive: select.value}));
   const ranges = node("div", "range");
   ranges.setAttribute("role", "group");
   ranges.setAttribute("aria-label", "Storage history and growth range");
   for (const days of [1, 7, 30, 90]) {
     const item = button(days === 1 ? "24 Hours" : days + " Days", null, () => {
-      if (view.days !== days) updateView({days}, true);
+      if (view.days !== days) updateView({days});
       ranges.querySelectorAll("button").forEach((value) => value.setAttribute("aria-pressed", String(value === item)));
     }, "");
     item.setAttribute("aria-pressed", String(days === view.days));
@@ -493,6 +495,13 @@ function renderChart(history) {
   const start = history[0].hour;
   const end = history.at(-1).hour;
   const labelDate = end - start < 86_400 ? chartTime : chartDate;
+  const delta = used.at(-1) - used[0];
+  const from = chartDateTime.format(start * 1000);
+  let summary = "Measured disk usage";
+  if (history[0].capacity === history.at(-1).capacity) {
+    summary = delta === 0 ? "No net change since " + from
+      : formatBytes(Math.abs(delta)) + (delta > 0 ? " more" : " less") + " used since " + from;
+  }
   const geometry = node("div", "chart");
   const ticks = node("div", "axis-y");
   ticks.setAttribute("aria-hidden", "true");
@@ -514,7 +523,7 @@ function renderChart(history) {
   times.setAttribute("aria-hidden", "true");
   for (const time of [start, end]) times.append(node("span", "", labelDate.format(time * 1000)));
   geometry.append(ticks, graphic, times);
-  container.replaceChildren(geometry);
+  container.replaceChildren(node("p", "rank-help", summary), geometry);
 }
 
 function entryName(entry, includePath) {
@@ -534,6 +543,49 @@ function entryName(entry, includePath) {
   return name;
 }
 
+function rankButton(entry, showsGrowth, includePath = true) {
+  const control = node("button", "rank-button");
+  control.type = "button";
+  control.dataset.entry = entryKey(entry);
+  const size = showsGrowth ? (entry.estimated ? "≈ " : "") + "+" + formatBytes(entry.growth) : formatBytes(entry.allocated, entry.estimated);
+  control.append(icon(entry.folder ? "folders" : "file"), entryName(entry, includePath),
+    node("span", "rank-value number" + (showsGrowth ? " growth" : ""), size), icon("right"));
+  control.addEventListener("click", () => openEntry(entry, control));
+  return control;
+}
+
+function folderGrowth(item, entry, control) {
+  const key = entryKey(entry);
+  const expanded = expandedGrowthFolder === key;
+  const label = expanded ? "Hide" : "Show";
+  const toggle = button(label + " Files", null, () => {
+    expandedGrowthFolder = expanded ? null : key;
+    renderRecentGrowth();
+  });
+  toggle.dataset.entry = key + ":contributors";
+  toggle.setAttribute("aria-expanded", String(expanded));
+  toggle.setAttribute("aria-label", label + " growing files in " + entry.name);
+  const actions = node("div", "growth-folder-row");
+  actions.append(control, toggle);
+  item.append(actions);
+  if (!expanded) return;
+  const preview = node("div", "growth-preview");
+  preview.id = "contributors-" + key;
+  toggle.setAttribute("aria-controls", preview.id);
+  if (entry.contributors.length < entry.growing_files) {
+    preview.append(node("p", "rank-help", "Top " + entry.contributors.length + " of "
+      + numbers.format(entry.growing_files) + " growing files"));
+  }
+  const files = node("ul", "growth-files");
+  for (const file of entry.contributors) {
+    const child = node("li");
+    child.append(rankButton({...file, drive: entry.drive}, true, false));
+    files.append(child);
+  }
+  preview.append(files);
+  item.append(preview);
+}
+
 function rank(container, key, entries) {
   if (!entries?.length) {
     const messages = {
@@ -546,16 +598,10 @@ function rank(container, key, entries) {
   }
   const list = node("ul", "ranking");
   for (const entry of entries.slice(0, 5)) {
-    const control = node("button", "rank-button");
-    control.type = "button";
-    control.dataset.entry = entryKey(entry);
-    const growth = key === "recent" && entry.growth > 0;
-    const size = growth ? (entry.estimated ? "≈ " : "") + "+" + formatBytes(entry.growth) : formatBytes(entry.allocated, entry.estimated);
-    control.append(icon(entry.folder ? "folders" : "file"), entryName(entry, true),
-      node("span", "rank-value number" + (growth ? " growth" : ""), size), icon("right"));
-    control.addEventListener("click", () => openEntry(entry, control));
+    const control = rankButton(entry, key === "recent" && entry.growth > 0);
     const item = node("li");
-    item.append(control);
+    if (key === "recent" && entry.contributors?.length) folderGrowth(item, entry, control);
+    else item.append(control);
     list.append(item);
   }
   replaceResults(container, list);

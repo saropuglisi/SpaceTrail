@@ -37,16 +37,31 @@ enum FileDeletionTests {
         try Data("unchanged".utf8).write(to: locked)
         precondition(chflags(locked.path, UInt32(UF_IMMUTABLE)) == 0)
         defer { _ = chflags(locked.path, 0) }
-        try verifyProtected(snapshot(locked, kind: .file), expectedInIndex: false)
+        let lockedEntry = try snapshot(locked, kind: .file)
+        do {
+            try FileDeletion.remove(lockedEntry)
+            preconditionFailure("A locked file must not be deleted")
+        } catch FileDeletion.Failure.locked { }
+        do {
+            try FileDeletion.moveToTrash(lockedEntry)
+            preconditionFailure("A locked file must not be moved to the Trash")
+        } catch FileDeletion.Failure.locked { }
         precondition(manager.fileExists(atPath: locked.path))
 
-        let original = root.appendingPathComponent("SpaceTrail-test-\(UUID()).txt")
+        let documents = root.appendingPathComponent("Documents", isDirectory: true)
+        try manager.createDirectory(at: documents, withIntermediateDirectories: true)
+        try verifyDeniedRemoval(in: documents, manager: manager)
+        try verifyHardLinkAllocation(in: documents, manager: manager)
+        let original = documents.appendingPathComponent("SpaceTrail-test-\(UUID()).txt")
         try Data("test".utf8).write(to: original)
         let first = try snapshot(original, kind: .file)
-        try FileDeletion.remove(first, access: .complete)
+        precondition(!DiskAccess.limited.includes(first.id))
+        precondition(!FileDeletion.isCurrent(first, access: .limited))
+        precondition(FileDeletion.canRemove(first) && FileDeletion.canMoveToTrash(first))
+        try FileDeletion.remove(first)
         precondition(!manager.fileExists(atPath: original.path))
         do {
-            try FileDeletion.remove(first, access: .complete)
+            try FileDeletion.remove(first)
             preconditionFailure("A missing file should be reported")
         } catch FileDeletion.Failure.missing { }
 
@@ -56,8 +71,8 @@ enum FileDeletionTests {
         try manager.moveItem(at: original, to: saved)
         let replacement = Data("new version".utf8)
         try replacement.write(to: original)
-        try mustReject { try FileDeletion.remove(stale, access: .complete) }
-        try mustReject { try FileDeletion.moveToTrash(stale, access: .complete) }
+        try mustReject { try FileDeletion.remove(stale) }
+        try mustReject { try FileDeletion.moveToTrash(stale) }
         let remaining = try Data(contentsOf: original)
         precondition(remaining == replacement)
 
@@ -69,21 +84,73 @@ enum FileDeletionTests {
         let moved = fixture.appendingPathComponent("outside-root")
         try manager.moveItem(at: parent, to: moved)
         try manager.createSymbolicLink(at: parent, withDestinationURL: moved)
-        try mustReject { try FileDeletion.remove(previousLocation, access: .complete) }
-        try mustReject { try FileDeletion.moveToTrash(previousLocation, access: .complete) }
+        try mustReject { try FileDeletion.remove(previousLocation) }
+        try mustReject { try FileDeletion.moveToTrash(previousLocation) }
         precondition(manager.fileExists(atPath: moved.appendingPathComponent("other.txt").path))
 
         let link = try snapshot(parent, kind: .symbolicLink)
         if CommandLine.arguments.contains("--trash") {
             try verifyTrash(link)
             try verifyTrash(snapshot(original, kind: .file))
+            try verifyTrashNameCollision(in: documents, manager: manager)
             print("Verified moving a test file and symlink to the Trash and restoring both.")
         }
-        try FileDeletion.remove(link, access: .complete)
+        try FileDeletion.remove(link)
         precondition(!manager.fileExists(atPath: parent.path))
         precondition(manager.fileExists(atPath: moved.appendingPathComponent("other.txt").path))
         try checkFolderTrash(home: root, manager: manager)
-        print("Verified protected paths and files, deletion, replacement, and symbolic links.")
+        print("Verified protected paths, locked files, permission failures, deletion, replacement, and symbolic links.")
+    }
+
+    private static func verifyHardLinkAllocation(in documents: URL, manager: FileManager) throws {
+        let original = documents.appendingPathComponent("Original.dat")
+        let alias = documents.appendingPathComponent("Hard link.dat")
+        try Data(repeating: 42, count: 16_384).write(to: original)
+        let indexed = try snapshot(original, kind: .file)
+        try manager.linkItem(at: original, to: alias)
+
+        let firstRelease = try FileDeletion.remove(indexed)
+        precondition(firstRelease == 0 && manager.fileExists(atPath: alias.path))
+        let info = try diskStat(alias.path)
+        let lastRelease = try FileDeletion.remove(snapshot(alias, kind: .file))
+        precondition(lastRelease == info.st_blocks * 512 && lastRelease > 0)
+        precondition(!manager.fileExists(atPath: alias.path))
+    }
+
+    private static func verifyTrashNameCollision(in documents: URL, manager: FileManager) throws {
+        let name = "SpaceTrail-test-\(UUID()).txt"
+        let first = documents.appendingPathComponent(name)
+        let second = documents.appendingPathComponent("Nested/\(name)")
+        try manager.createDirectory(at: second.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        guard let firstDestination = try FileDeletion.moveToTrash(snapshot(first, kind: .file)) else {
+            preconditionFailure("Missing Trash destination")
+        }
+        defer { try? manager.moveItem(at: firstDestination, to: first) }
+        guard let secondDestination = try FileDeletion.moveToTrash(snapshot(second, kind: .file)) else {
+            preconditionFailure("Missing renamed Trash destination")
+        }
+        defer { try? manager.moveItem(at: secondDestination, to: second) }
+        precondition(firstDestination != secondDestination)
+        let firstContents = try String(contentsOf: firstDestination, encoding: .utf8)
+        let secondContents = try String(contentsOf: secondDestination, encoding: .utf8)
+        precondition(firstContents == "first" && secondContents == "second")
+    }
+
+    private static func verifyDeniedRemoval(in documents: URL, manager: FileManager) throws {
+        let folder = documents.appendingPathComponent("Read Only")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: file)
+        let entry = try snapshot(file, kind: .file)
+        precondition(chmod(folder.path, 0o500) == 0)
+        defer { _ = chmod(folder.path, 0o700) }
+        do {
+            try FileDeletion.remove(entry)
+            preconditionFailure("A file in a read-only folder must not be deleted")
+        } catch FileDeletion.Failure.system(let code) where code == EACCES || code == EPERM { }
+        precondition(manager.fileExists(atPath: file.path))
     }
 
     private static func checkFolderTrash(home: URL, manager: FileManager) throws {
@@ -99,10 +166,10 @@ enum FileDeletionTests {
         let data = Data("folder contents".utf8)
         try data.write(to: child)
         let entry = try snapshot(folder, kind: .directory)
-        precondition(FileDeletion.canMoveToTrash(entry, access: .complete))
-        precondition(!FileDeletion.canRemove(entry, access: .complete))
+        precondition(FileDeletion.canMoveToTrash(entry))
+        precondition(!FileDeletion.canRemove(entry))
         do {
-            try FileDeletion.remove(entry, access: .complete)
+            try FileDeletion.remove(entry)
             preconditionFailure("Permanent file deletion must reject directories")
         } catch FileDeletion.Failure.unavailable { }
         if CommandLine.arguments.contains("--trash") {
@@ -113,7 +180,7 @@ enum FileDeletionTests {
         }
         try manager.moveItem(at: folder, to: folder.appendingPathExtension("previous"))
         try manager.createDirectory(at: folder, withIntermediateDirectories: false)
-        try mustReject { try FileDeletion.moveToTrash(entry, access: .complete) }
+        try mustReject { try FileDeletion.moveToTrash(entry) }
         precondition(manager.fileExists(atPath: folder.path))
     }
 
@@ -133,24 +200,22 @@ enum FileDeletionTests {
         } catch FileDeletion.Failure.changed { }
     }
 
-    private static func verifyProtected(_ entry: StorageEntry, expectedInIndex: Bool = true) throws {
-        if expectedInIndex {
-            precondition(!FileDeletion.canRemove(entry, access: .complete))
-            precondition(!FileDeletion.canMoveToTrash(entry, access: .complete))
-        }
+    private static func verifyProtected(_ entry: StorageEntry) throws {
+        precondition(!FileDeletion.canRemove(entry))
+        precondition(!FileDeletion.canMoveToTrash(entry))
         do {
-            try FileDeletion.remove(entry, access: .complete)
+            try FileDeletion.remove(entry)
             preconditionFailure("A protected item must not be deleted")
         } catch FileDeletion.Failure.unavailable { }
         do {
-            try FileDeletion.moveToTrash(entry, access: .complete)
+            try FileDeletion.moveToTrash(entry)
             preconditionFailure("A protected item must not be moved to the Trash")
         } catch FileDeletion.Failure.unavailable { }
     }
 
     private static func verifyTrash(_ entry: StorageEntry) throws {
         let source = URL(fileURLWithPath: entry.id.path)
-        guard let destination = try FileDeletion.moveToTrash(entry, access: .complete) else {
+        guard let destination = try FileDeletion.moveToTrash(entry) else {
             preconditionFailure("The Trash operation should report its destination")
         }
         let sourceRemoved = (try? diskStat(entry.id.path)) == nil

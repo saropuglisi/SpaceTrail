@@ -4,6 +4,8 @@ import SwiftUI
 
 struct SpaceOverviewView: View {
     @Bindable var model: DashboardModel
+    @State private var expandedGrowthFolder: EntryKey?
+    @State private var growthPreview: URL?
 
     var body: some View {
         if model.overview != nil || model.volumeSpace != nil {
@@ -141,6 +143,7 @@ struct SpaceOverviewView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .quickLookPreview($growthPreview)
     }
 
     @ViewBuilder
@@ -156,26 +159,67 @@ struct SpaceOverviewView: View {
                 if model.groupsRecentGrowthByFolder {
                     ForEach(folders) { change in
                         Divider()
-                        growthRow(change.entry, bytes: change.bytes, detail: change.fileCount == 1
-                                  ? "1 file grew" : "\(StorageStyle.count(change.fileCount)) files grew")
+                        growthFolder(change)
                     }
                 } else {
                     ForEach(files) { change in
                         Divider()
-                        growthRow(change.entry, bytes: change.bytes,
-                                  detail: change.observed.formatted(StorageStyle.dateAndTime))
-                            .contextMenu {
-                                if change.entry.parent != nil {
-                                    Button("Open Containing Folder") { model.openContainingFolder(of: change.entry) }
-                                }
-                            }
+                        growthFile(change, showsPath: true)
                     }
                 }
             }
         }
     }
 
-    private func growthRow(_ entry: StorageEntry, bytes: Int64, detail: String) -> some View {
+    private func growthFolder(_ change: FolderGrowth) -> some View {
+        let expanded = expandedGrowthFolder == change.id
+        let files = change.contributors.filter { !model.hidesRemovedEntry($0.entry) }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                growthRow(change.entry, bytes: change.bytes, detail: change.fileCount == 1
+                          ? "1 file grew" : "\(StorageStyle.count(change.fileCount)) files grew")
+                if !files.isEmpty {
+                    Button(expanded ? "Hide Files" : "Show Files") {
+                        expandedGrowthFolder = expanded ? nil : change.id
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityLabel("\(expanded ? "Hide" : "Show") growing files in \(change.entry.name)")
+                }
+            }
+            if expanded && !files.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    if Int64(files.count) < change.fileCount {
+                        Text("Top \(StorageStyle.count(files.count)) of \(StorageStyle.count(change.fileCount)) growing files")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 5)
+                    }
+                    ForEach(files) { file in
+                        Divider()
+                        growthFile(file, showsPath: false)
+                    }
+                }
+                .padding(.leading, 25)
+                .padding(.trailing, 4)
+            }
+        }
+    }
+
+    private func growthFile(_ change: FileGrowth, showsPath: Bool) -> some View {
+        growthRow(change.entry, bytes: change.bytes, detail: change.observed.formatted(StorageStyle.dateAndTime),
+                  showsPath: showsPath)
+            .contextMenu {
+                if let url = model.previewURL(for: change.entry) {
+                    Button("Preview") { growthPreview = url }
+                }
+                if change.entry.parent != nil {
+                    Button("Open Containing Folder") { model.openContainingFolder(of: change.entry) }
+                }
+            }
+    }
+
+    private func growthRow(_ entry: StorageEntry, bytes: Int64, detail: String, showsPath: Bool = true) -> some View {
         let size = StorageStyle.size(bytes)
         let action = entry.isFolder ? "Open in Folders" : "Show in Finder"
         return Button {
@@ -190,7 +234,7 @@ struct SpaceOverviewView: View {
                     Text(entry.id.path == entry.id.tree.root ? model.volumeName : entry.name)
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
-                    if let parent = entry.parent {
+                    if showsPath, let parent = entry.parent {
                         Text(StorageStyle.location(parent))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -305,7 +349,7 @@ private struct StorageHistoryView: View, Equatable {
                 Text(active.map {
                     let date = $0.date.formatted(.dateTime.day().month().hour().minute().locale(StorageStyle.locale))
                     return "\(date) · \(StorageStyle.size($0.used)) used"
-                } ?? "Measured disk usage")
+                } ?? measuredChange(samples))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 Chart {
@@ -339,6 +383,17 @@ private struct StorageHistoryView: View, Equatable {
             }
         }
         .onChange(of: days) { _, _ in dateSelection = nil }
+    }
+
+    private func measuredChange(_ samples: [StorageSample]) -> String {
+        guard let first = samples.first, let last = samples.last, first.capacity == last.capacity else {
+            return "Measured disk usage"
+        }
+        let date = first.date.formatted(StorageStyle.dateAndTime)
+        let change = last.used - first.used
+        if change == 0 { return "No net change since \(date)" }
+        let direction = change > 0 ? "more" : "less"
+        return "\(StorageStyle.size(abs(change))) \(direction) used since \(date)"
     }
 
     private func chartDomain(_ samples: [StorageSample]) -> ClosedRange<Int64> {

@@ -345,7 +345,7 @@ final class FileScanner {
         }
     }
 
-    private func forget(_ key: EntryKey, previous: StorageEntry?, trackPeers: Bool = true) throws {
+    func forget(_ key: EntryKey, previous: StorageEntry?, trackPeers: Bool = true) throws {
         if previous?.isFolder == true {
             try index.scheduleRepair(key, mode: .remove)
         } else {

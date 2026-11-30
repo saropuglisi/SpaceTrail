@@ -9,12 +9,20 @@ struct DeletionSelection: Identifiable {
 
 struct DeletionSpace: Identifiable, Equatable, Sendable {
     let id = UUID()
-    let bytes: Int64?
+    let change: VolumeSpace.AfterDeletion
 
     var message: String {
-        guard let bytes else { return "Freed space could not be measured" }
-        if bytes == 0 { return "Free space did not increase" }
-        return "\(StorageStyle.size(bytes)) freed"
+        switch change {
+        case .measured(0): return "0 bytes gained so far"
+        case .measured(let bytes): return "\(StorageStyle.size(bytes)) more free on disk"
+        case .exceedsFileAllocation: return "Disk activity affected the free-space reading"
+        case .unavailable: return "Free-space measurement unavailable"
+        }
+    }
+
+    var showsIncrease: Bool {
+        if case .measured(let bytes) = change { return bytes > 0 }
+        return false
     }
 }
 
@@ -25,7 +33,7 @@ struct DeletionSpaceNotice: View {
         Label {
             Text(space.message).font(.callout.weight(.semibold)).monospacedDigit()
         } icon: {
-            Image(systemName: (space.bytes ?? 0) > 0 ? "checkmark.circle.fill" : "internaldrive")
+            Image(systemName: space.showsIncrease ? "checkmark.circle.fill" : "internaldrive")
                 .foregroundStyle(StorageStyle.accent)
                 .accessibilityHidden(true)
         }
@@ -39,8 +47,10 @@ struct DeletionSpaceNotice: View {
 
 struct ConfirmDeletionView: View {
     let entries: [StorageEntry]
+    let previewSource: (StorageEntry) -> URL?
     let confirm: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var preview: URL?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -48,19 +58,29 @@ struct ConfirmDeletionView: View {
                     "Permanently delete \(StorageStyle.count(entries.count)) files?")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
-            Text("This permanently removes the selected files.")
-                .foregroundStyle(.secondary)
-            List(entries) { entry in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(entry.name).fontWeight(.medium).lineLimit(1)
-                    Text(StorageStyle.location(entry.parent ?? entry.id.path))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 4) {
+                if entries.count > 1 {
+                    let total = entries.reduce(Int64(0)) { sum, entry in
+                        sum + min(entry.allocated, Int64.max - sum)
+                    }
+                    Text("\(StorageStyle.size(total)) allocated across selected files")
+                        .fontWeight(.medium).monospacedDigit()
                 }
-                .help(entry.displayPath)
-                .accessibilityElement(children: .combine)
+                Text("Shared data and snapshots can keep space in use after deletion.")
+                    .foregroundStyle(.secondary)
             }
-            .listStyle(.inset)
-            .frame(height: min(224, CGFloat(entries.count) * 44 + 22))
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(entries) { entry in
+                        if entry.id != entries.first?.id { Divider() }
+                        fileRow(entry)
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+            .frame(height: min(224, CGFloat(entries.count) * 45))
+            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
+            .accessibilityElement(children: .contain)
             .accessibilityLabel("Files to Delete")
             HStack(spacing: 8) {
                 Spacer()
@@ -71,7 +91,38 @@ struct ConfirmDeletionView: View {
         }
         .padding(20)
         .frame(width: 478)
-        .onExitCommand { dismiss() }
+        .quickLookPreview($preview)
+        .onExitCommand {
+            if preview != nil { preview = nil }
+            else { dismiss() }
+        }
+    }
+
+    private func fileRow(_ entry: StorageEntry) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.name).fontWeight(.medium).lineLimit(1)
+                Text(StorageStyle.location(entry.parent ?? entry.id.path))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            .help(entry.displayPath)
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 0)
+            Text("\(StorageStyle.size(entry.allocated)) on disk")
+                .font(.caption).monospacedDigit()
+                .fixedSize()
+                .help(DiskUsage.allocated(entry.allocated).explanation)
+            if let url = previewSource(entry) {
+                Button { preview = url } label: {
+                    Label("Preview \(entry.name)", systemImage: "eye").labelStyle(.iconOnly)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.borderless)
+                .help("Open in Quick Look")
+            }
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -120,12 +171,18 @@ struct DeletionStatusView: View {
                         Text("Items still take up space in the Trash.")
                             .font(.caption)
                     }
+                    if let reason = report.singleFailureReason {
+                        Text(reason).font(.caption)
+                    }
                 }
                 .accessibilityElement(children: .combine)
                 Spacer(minLength: 0)
                 if report.hasItemsInTrash {
-                    Button("Open Trash") { NSWorkspace.shared.open(FileDeletion.trashDirectory) }
-                        .fixedSize()
+                    Button(report.trashDestinations.isEmpty ? "Open Trash" : "Show in Trash") {
+                        if report.trashDestinations.isEmpty { NSWorkspace.shared.open(FileDeletion.trashDirectory) }
+                        else { NSWorkspace.shared.activateFileViewerSelecting(report.trashDestinations) }
+                    }
+                    .fixedSize()
                 }
                 if !report.failures.isEmpty {
                     Button("Show Errors") { showsFailures = true }

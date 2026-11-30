@@ -163,6 +163,7 @@ public struct FolderGrowth: Identifiable, Equatable, Sendable {
     public let entry: StorageEntry
     public let bytes: Int64
     public let fileCount: Int64
+    public internal(set) var contributors: [FileGrowth] = []
 
     public var id: EntryKey { entry.id }
 }

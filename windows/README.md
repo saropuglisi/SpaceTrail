@@ -12,7 +12,7 @@ SpaceTrail starts scanning accessible fixed drives with drive letters automatica
 
 On first launch, choose **Open at Sign-in** to open the SpaceTrail window when you sign in to Windows, or **Not Now** to keep your current startup setting. Under **Settings → Startup**, choose whether to open SpaceTrail, index in the background, or turn startup off. The broker continues in the notification area after you close the window.
 
-- **Storage** shows capacity, history, and recent growth by file or folder. Select a growing folder to browse it. **Find Large Files** opens Files at a 100 MB minimum and keeps the selected drive.
+- **Storage** shows capacity, how much disk usage changed, and recent growth by file or folder. Use **Show Files** to inspect the files that contributed most to a folder’s growth. Select the folder name to browse it. **Find Large Files** opens Files at a 100 MB minimum and keeps the selected drive.
 - **Files and Search** combine name, file type, and minimum size on disk. Preview supported files with Windows thumbnails and use **Open Containing Folder** to browse their location.
 - **Folders and Map** show the space used by subfolders and let you open locations in Explorer.
 

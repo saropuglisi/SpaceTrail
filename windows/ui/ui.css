@@ -175,7 +175,7 @@ select { max-width: min(265px, 100%); text-overflow: ellipsis; }
 .rank-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .rank-help { color: var(--muted); font-size: 12px; margin: 3px 0 8px; }
 .ranking { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
-.ranking li + li { border-top: 1px solid var(--line); }
+.ranking > li + li, .growth-files > li + li { border-top: 1px solid var(--line); }
 .rank-button { width: 100%; display: flex; align-items: center; gap: 8px; min-height: 43px; padding: 5px 4px; text-align: start; border-radius: 4px; }
 .rank-button:hover { background: var(--surface); }
 .rank-name { flex: 1; min-width: 0; }
@@ -186,6 +186,12 @@ select { max-width: min(265px, 100%); text-overflow: ellipsis; }
 .rank-value.growth { color: var(--growth); }
 .rank-button > .icon { color: var(--muted); }
 .rank-button > .icon:last-child { width: 13px; }
+.growth-folder-row { display: flex; align-items: center; gap: 6px; }
+.growth-folder-row .rank-button { flex: 1; min-width: 0; }
+.growth-folder-row > .button { flex: none; font-size: 12px; }
+.growth-preview { margin: 0 4px 4px 24px; border-inline-start: 1px solid var(--line); padding-inline-start: 8px; }
+.growth-files { margin: 0; padding: 0; list-style: none; }
+.growth-files .rank-button { min-height: 32px; }
 
 .check { display: inline-flex; align-items: center; gap: 7px; min-height: 29px; cursor: pointer; }
 .check input { width: 15px; height: 15px; margin: 0; accent-color: var(--action); flex: none; }

@@ -85,11 +85,13 @@ struct DeletionReport: Sendable {
 
     let method: RemovalMethod
     var removed: [StorageEntry] = []
+    var trashDestinations: [URL] = []
     var missing: [StorageEntry] = []
     var failures: [Failure] = []
     var space: DeletionSpace?
 
     var hasItemsInTrash: Bool { method == .trash && !removed.isEmpty }
+    var singleFailureReason: String? { failures.count == 1 ? failures.first?.reason : nil }
 
     var summary: String {
         var parts: [String] = []
@@ -668,7 +670,7 @@ final class DashboardModel {
     }
 
     func canRemove(_ entries: [StorageEntry], by method: RemovalMethod, from source: RemovalSource = .browser) -> Bool {
-        guard let access = foregroundAccess, !entries.isEmpty, removalInProgress == nil,
+        guard diskAccess != nil, !entries.isEmpty, removalInProgress == nil,
               !entries.contains(where: hidesRemovedEntry) else { return false }
         switch source {
         case .browser:
@@ -677,27 +679,35 @@ final class DashboardModel {
         case .map(let folder):
             guard activeSection == .map, folder == mapFolder, method == .trash,
                   entries.count == 1, let entry = entries.first, entry.id.tree == folder.tree,
+                  !entry.isFolder || foregroundAccess?.includes(entry.id) == true,
                   entry.id != folder, entry.id.path.hasPrefix(folder.path == "/" ? "/" : folder.path + "/") else { return false }
         }
         switch method {
-        case .trash: return entries.allSatisfy { FileDeletion.canMoveToTrash($0, access: access) }
-        case .permanent: return entries.allSatisfy { FileDeletion.canRemove($0, access: access) }
+        case .trash: return entries.allSatisfy(FileDeletion.canMoveToTrash)
+        case .permanent: return entries.allSatisfy(FileDeletion.canRemove)
         }
     }
 
     func remove(_ entries: [StorageEntry], by method: RemovalMethod, from source: RemovalSource = .browser) async {
-        guard canRemove(entries, by: method, from: source), let access = foregroundAccess else { return }
+        guard canRemove(entries, by: method, from: source) else { return }
         removalInProgress = method
         deletionReport = nil
         deletionNotice = nil
+        let support = reader.support
         let result = await Task.detached(priority: .userInitiated) {
             let before = method == .permanent ? VolumeSpace.read() : nil
             var report = DeletionReport(method: method)
+            var maximumReleased: Int64 = 0
             for entry in entries {
                 do {
                     switch method {
-                    case .trash: try FileDeletion.moveToTrash(entry, access: access)
-                    case .permanent: try FileDeletion.remove(entry, access: access)
+                    case .trash:
+                        if let destination = try FileDeletion.moveToTrash(entry) {
+                            report.trashDestinations.append(destination)
+                        }
+                    case .permanent:
+                        let released = try FileDeletion.remove(entry)
+                        maximumReleased += min(released, Int64.max - maximumReleased)
                     }
                     report.removed.append(entry)
                 } catch FileDeletion.Failure.missing {
@@ -706,12 +716,14 @@ final class DashboardModel {
                     report.failures.append(.init(entry: entry, reason: error.localizedDescription))
                 }
             }
-            return (report, before)
+            try? FileDeletion.recordRemovals(report.removed + report.missing, in: support)
+            return (report: report, before: before, maximumReleased: maximumReleased)
         }.value
-        var report = result.0
+        var report = result.report
         hideRemoved(report.removed + report.missing, inTrash: method == .trash)
         if method == .permanent, !report.removed.isEmpty {
-            let space = DeletionSpace(bytes: await measureFreedSpace(since: result.1))
+            let change = await measureFreedSpace(since: result.before, maximum: result.maximumReleased)
+            let space = DeletionSpace(change: change)
             report.space = space
             deletionNotice = space
         } else {
@@ -719,7 +731,10 @@ final class DashboardModel {
         }
         deletionReport = report
         removalInProgress = nil
-        if method == .trash { AccessibilityNotification.Announcement(report.summary).post() }
+        if report.space == nil {
+            let message = report.singleFailureReason.map { "\(report.summary). \($0)" } ?? report.summary
+            AccessibilityNotification.Announcement(message).post()
+        }
     }
 
     private func hideRemoved(_ entries: [StorageEntry], inTrash: Bool) {
@@ -740,9 +755,9 @@ final class DashboardModel {
         return space
     }
 
-    private func measureFreedSpace(since before: VolumeSpace?) async -> Int64? {
+    private func measureFreedSpace(since before: VolumeSpace?, maximum: Int64) async -> VolumeSpace.AfterDeletion {
         var latest = refreshVolumeSpace()
-        guard let before else { return nil }
+        guard let before else { return .unavailable }
 
         // Allow the volume to publish the reclaimed blocks after the unlink completes.
         for delay in [120, 240, 480] {
@@ -750,9 +765,10 @@ final class DashboardModel {
             guard let reading = refreshVolumeSpace() else { continue }
             let settled = reading == latest
             latest = reading
-            if settled, let bytes = reading.increase(since: before), bytes > 0 { return bytes }
+            let change = reading.changeAfterDeletion(since: before, maximum: maximum)
+            if settled, case .measured(let bytes) = change, bytes > 0 { return change }
         }
-        return latest?.increase(since: before)
+        return latest?.changeAfterDeletion(since: before, maximum: maximum) ?? .unavailable
     }
 
     func refreshService() {

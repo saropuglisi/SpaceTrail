@@ -95,6 +95,7 @@ final class StorageGrowthIndex {
         let cutoff = bucket(Date().timeIntervalSince1970) - Int64(days) * 86_400
         var files: [FileGrowth] = []
         var folders: [FolderGrowth] = []
+        var contributors: [EntryKey: [FileGrowth]] = [:]
         let sameFolder: String
         switch schema {
         case .fullPaths: sameFolder = "f.path = totals.parent"
@@ -120,13 +121,19 @@ final class StorageGrowthIndex {
                 SELECT parent, SUM(growth) AS growth, MAX(observed) AS observed, COUNT(*) AS file_count
                 FROM matched WHERE parent IS NOT NULL GROUP BY parent
             ), largest_folders AS (
-                SELECT f.rowid AS entry_id, totals.growth, totals.observed, totals.file_count
+                SELECT f.rowid AS entry_id, totals.growth, totals.observed, totals.file_count, totals.parent
                 FROM totals CROSS JOIN entries f ON f.tree = 0 AND f.kind = 1 AND \(sameFolder)
                 ORDER BY totals.growth DESC, totals.observed DESC, f.rowid DESC LIMIT 8
+            ), folder_files AS (
+                SELECT entry_id, growth, observed,
+                    ROW_NUMBER() OVER (PARTITION BY parent ORDER BY growth DESC, observed DESC, entry_id DESC) AS position
+                FROM matched WHERE parent IN (SELECT parent FROM largest_folders)
             ), ranked AS (
-                SELECT * FROM largest_files UNION ALL SELECT * FROM largest_folders
+                SELECT entry_id, growth, observed, file_count, 0 AS contributor FROM largest_files
+                UNION ALL SELECT entry_id, growth, observed, file_count, 0 FROM largest_folders
+                UNION ALL SELECT entry_id, growth, observed, 0, 1 FROM folder_files WHERE position <= 5
             )
-            SELECT \(schema.columns()), r.growth, r.observed, r.file_count
+            SELECT \(schema.columns()), r.growth, r.observed, r.file_count, r.contributor
             FROM ranked r JOIN entries e ON e.rowid = r.entry_id
             ORDER BY r.growth DESC, r.observed DESC, e.rowid DESC
             """, [.int(cutoff)]) { row in
@@ -136,10 +143,18 @@ final class StorageGrowthIndex {
                 if count > 0 {
                     folders.append(FolderGrowth(entry: entry, bytes: bytes, fileCount: count))
                 } else {
-                    files.append(FileGrowth(entry: entry, bytes: bytes,
-                                            observed: Date(timeIntervalSince1970: sqlReal(row, 16))))
+                    let change = FileGrowth(entry: entry, bytes: bytes,
+                                            observed: Date(timeIntervalSince1970: sqlReal(row, 16)))
+                    if sqlInt(row, 18) != 0, let parent = entry.parent {
+                        contributors[EntryKey(tree: entry.id.tree, path: parent), default: []].append(change)
+                    } else {
+                        files.append(change)
+                    }
                 }
             }
+        for index in folders.indices {
+            folders[index].contributors = contributors[folders[index].id] ?? []
+        }
         return RecentGrowth(since: Date(timeIntervalSince1970: since), files: files, folders: folders)
     }
 

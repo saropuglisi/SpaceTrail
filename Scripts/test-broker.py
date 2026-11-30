@@ -62,6 +62,13 @@ def verify(broker, base):
     def row(path):
         return query("SELECT kind, logical, files FROM indexed_entries WHERE path = ?", (str(path),))
 
+    def recorded_removal(path):
+        (tree, inode, created, modified), = query(
+            "SELECT tree, inode, created, modified FROM indexed_entries WHERE path = ?", (str(path),))
+        # Swift's Codable dates are measured from January 1, 2001.
+        return {"key": {"tree": tree, "path": str(path)}, "inode": inode,
+                "created": created - 978_307_200, "modified": modified - 978_307_200}
+
     def usage(path):
         return query("""
             SELECT f.exclusive, f.shared, f.measured, f.incomplete
@@ -251,7 +258,28 @@ def verify(broker, base):
             OR e.files <> (SELECT coalesce(sum(c.files), 0) FROM entries c WHERE c.parent=e.directory))
             """) == []
 
+        documents = root / "Users" / Path.home().name / "Documents"
+        documents.mkdir(parents=True, exist_ok=True)
+        removed = documents / "queued-removal.txt"
+        replaced = documents / "replace-before-replay.txt"
+        removed.write_bytes(b"old content")
+        replaced.write_bytes(b"old content")
+        wait(lambda: row(removed) and row(replaced), "index files for removal recovery")
+        confirmed = recorded_removal(removed)
+        obsolete = recorded_removal(replaced)
+        replaced.rename(base / "previous-file.txt")
+        replaced.write_bytes(b"replacement")
+        wait(lambda: row(replaced) and recorded_removal(replaced)["inode"] != obsolete["inode"], "index replacement file")
+
         stop(process)
+        # Replay a confirmed removal in a folder skipped by the limited broker.
+        removed.unlink()
+        removals = support / "removed-files"
+        removals.mkdir()
+        damaged = removals / "damaged.json"
+        damaged.write_text("[")
+        pending = removals / "confirmed.json"
+        pending.write_text(json.dumps([confirmed, obsolete]))
         # Older limited indexes could leave Shared/Library untouched. Seed a
         # stale name without a corresponding filesystem event.
         (support / "access.json").write_text('"limited"')
@@ -263,6 +291,10 @@ def verify(broker, base):
         assert row(stale) and not row(shared)
         process = start()
         wait(lambda: not row(stale) and row(shared) == [(0, 4096, 1)], "repair previously skipped Shared Library")
+        wait(lambda: not row(removed) and not pending.exists() and not damaged.exists(),
+             "replay confirmed removals alongside an unreadable record", timeout=12)
+        assert row(documents) == [(1, len(b"replacement"), 1)]
+        assert row(replaced) == [(0, len(b"replacement"), 1)] and replaced.read_bytes() == b"replacement"
         assert query("SELECT value FROM meta WHERE key = 'baselineAt'") == baseline
 
         # Finder's Move to Trash is a rename to an excluded destination.
@@ -492,4 +524,4 @@ if __name__ == "__main__":
         verify(executable, Path(directory).resolve())
     with tempfile.TemporaryDirectory(prefix="spacetrail-resume-") as directory:
         verify_resume(executable, Path(directory).resolve())
-    print("Verified scanning, search, APFS clones, Finder-style moves to Trash, FSEvents, resumption, and SQLite migration.")
+    print("Verified scanning, search, APFS clones, Finder-style moves to Trash, confirmed removal recovery, FSEvents, resumption, and SQLite migration.")

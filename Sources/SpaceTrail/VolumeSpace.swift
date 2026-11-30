@@ -2,6 +2,12 @@ import Foundation
 import SpaceTrailCore
 
 struct VolumeSpace: Equatable, Sendable {
+    enum AfterDeletion: Equatable, Sendable {
+        case measured(Int64)
+        case exceedsFileAllocation
+        case unavailable
+    }
+
     let capacity: Int64
     let available: Int64
 
@@ -15,8 +21,9 @@ struct VolumeSpace: Equatable, Sendable {
         return VolumeSpace(capacity: Int64(capacity), available: Int64(available))
     }
 
-    func increase(since previous: VolumeSpace) -> Int64? {
-        guard capacity == previous.capacity else { return nil }
-        return max(0, available - previous.available)
+    func changeAfterDeletion(since previous: VolumeSpace, maximum: Int64) -> AfterDeletion {
+        guard capacity == previous.capacity else { return .unavailable }
+        let change = max(0, available - previous.available)
+        return change <= maximum ? .measured(change) : .exceedsFileAllocation
     }
 }
