@@ -90,6 +90,7 @@ final class IndexWriter {
     private let support: URL
     lazy var footprints = FootprintIndex(db: db, schema: schema)
     lazy var growth = StorageGrowthIndex(db: db, schema: schema)
+    lazy var deleted = DeletedHistory(db: db)
 
     static let reserve: Int64 = 512 * 1_048_576
 
@@ -164,6 +165,7 @@ final class IndexWriter {
                 """)
             try footprints.createTables()
             try growth.createTables()
+            try deleted.createTables()
             if newIndex { try db.run("PRAGMA user_version = \(schema.rawValue)") }
             if !deferIndexes {
                 try createIndexes()
@@ -368,6 +370,8 @@ final class IndexWriter {
             INSERT INTO pending_repair VALUES (?, ?, ?)
             ON CONFLICT(tree, path) DO UPDATE SET mode = max(mode, excluded.mode)
             """, key.values + [.int(mode.rawValue)])
+        // Walking the data volume from its root is the long case worth a percentage.
+        if mode == .walk, key.tree == .data, key.path == key.tree.root { try startRecheck() }
     }
 
     func nextRepair() throws -> (key: EntryKey, mode: RepairMode)? {
@@ -427,6 +431,7 @@ final class IndexWriter {
         while try deleteDescendants(key, through: &lastDirectory, limit: 4_096) == 4_096 {
             try finishBatch()
         }
+        if let previous { try rememberIfEmptied(previous) }
         try deleteEntry(key)
         if schema.hasParentReferences { try db.run("DELETE FROM parent_paths WHERE \(subtreeWhere)", key.subtreeValues) }
         try deleteGaps(in: key)
@@ -462,9 +467,22 @@ final class IndexWriter {
                 removed.append(.init(rowID: sqlInt($0, 0), key: EntryKey(tree: key.tree, path: path), footprint: nil))
             }
         }
+        try db.query("""
+            SELECT d.path, e.name, e.kind, e.logical, e.inode
+            FROM (\(descendants)) d CROSS JOIN entries e ON e.rowid = d.entry_id
+            """, values) {
+            guard let path = sqlText($0, 0), let name = sqlText($0, 1) else { return }
+            try deleted.recordIfEmptied(key: EntryKey(tree: key.tree, path: path), name: name,
+                                        kind: sqlInt($0, 2), size: sqlInt($0, 3), inode: sqlInt($0, 4))
+        }
         try footprints.apply(removed, trackPeers: true)
         try db.run("DELETE FROM entries WHERE rowid IN (SELECT entry_id FROM (\(descendants)))", values)
         return db.changes
+    }
+
+    func rememberIfEmptied(_ entry: StorageEntry) throws {
+        try deleted.recordIfEmptied(key: entry.id, name: entry.name, kind: Int64(entry.kind.rawValue),
+                                    size: entry.logical, inode: entry.inode)
     }
 
     func forgetFootprint(_ key: EntryKey, trackPeers: Bool = true) throws {

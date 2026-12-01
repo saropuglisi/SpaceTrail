@@ -31,6 +31,7 @@ public final class StorageBroker {
     private var scanTotal: Int64 = 0
     private var scanStarted: Double = 0
     private var scanStartCount: Int64 = 0
+    private var recheckStart: (done: Int64, time: Double)?
     private var lastManualCheck = -Double.infinity
     private let parentPID: Int32?
     private let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
@@ -103,6 +104,10 @@ public final class StorageBroker {
         observers.append(center.addObserver(forName: IndexedFileRemoval.notification, object: support.path, queue: nil) {
             [weak self] _ in
             self?.worker.async { [weak self] in self?.applyRecordedRemovals() }
+        })
+        observers.append(center.addObserver(forName: SpaceTrailPaths.clearDeletedNotification, object: support.path, queue: nil) {
+            [weak self] _ in
+            self?.worker.async { [weak self] in self?.clearDeletedHistory() }
         })
         observers.append(center.addObserver(forName: SpaceTrailPaths.accessNotification, object: support.path, queue: nil) {
             _ in exit(EXIT_SUCCESS)
@@ -280,6 +285,18 @@ public final class StorageBroker {
         } catch { fail(error) }
     }
 
+    private func clearDeletedHistory() {
+        guard scanner != nil else { return }
+        do {
+            try index.db.transaction("BEGIN IMMEDIATE") {
+                try index.deleted.clear()
+                try saveRevision(sample: false, touchedFiles: false)
+            }
+        } catch {
+            logger.notice("Clearing deleted history failed · \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
     private func applyRecordedRemovals() {
         guard scanner != nil else { return }
         let manager = FileManager.default
@@ -295,6 +312,13 @@ public final class StorageBroker {
                     try index.db.transaction("BEGIN IMMEDIATE") {
                         var changed = false
                         for removal in removals {
+                            // The app deleted this file itself, even if FSEvents already dropped its row.
+                            if removal.permanent == true {
+                                try index.deleted.record(key: removal.key, name: pathName(removal.key.path),
+                                                         kind: Int64(EntryKind.file.rawValue),
+                                                         size: removal.size ?? 0, inode: removal.inode)
+                                changed = true
+                            }
                             guard let entry = try index.entry(removal.key), removal.matches(entry) else { continue }
                             if access.includes(entry.id) {
                                 if try scanner.refresh(entry.id) { changed = true }
@@ -357,6 +381,8 @@ public final class StorageBroker {
     private func scheduleRepairs(after delay: Double = 0.02) throws {
         guard !repairScheduled else { return }
         guard try index.nextRepair() != nil else {
+            try index.finishRecheck()
+            recheckStart = nil
             if phase != .monitoring { publish(.monitoring) }
             if footprintsComplete { cacheReleaseTimer?.schedule(deadline: .now() + .seconds(8), leeway: .seconds(1)) }
             return
@@ -375,11 +401,13 @@ public final class StorageBroker {
                 let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
                 try self.index.checkDiskSpace()
                 try self.index.db.transaction("BEGIN IMMEDIATE") {
+                    let before = self.scanner.processed
                     for _ in 0..<(lowPower ? 4 : 12) {
                         guard let job = try self.index.nextRepair() else { break }
                         try self.scanner.repair(job.key, mode: job.mode)
                         if ProcessInfo.processInfo.systemUptime - started > 0.065 { break }
                     }
+                    try self.index.advanceRecheck(by: self.scanner.processed - before)
                     try self.saveRevision(sample: false)
                 }
                 let pause = (ProcessInfo.processInfo.systemUptime - started) * (lowPower ? 3 : 1.25)
@@ -525,11 +553,19 @@ public final class StorageBroker {
 
     private func publish(_ phase: BrokerState.Phase, processed: Int64 = 0, detail: String? = nil) {
         self.phase = phase
-        let fraction = phase == .scanning && scanTotal > 0
+        var fraction = phase == .scanning && scanTotal > 0
             ? min(Double(processed) / Double(scanTotal), 0.99) : nil
         let elapsed = ProcessInfo.processInfo.systemUptime - scanStarted
-        let remaining: Double? = phase == .scanning && elapsed >= 5 && processed > scanStartCount && processed < scanTotal
+        var remaining: Double? = phase == .scanning && elapsed >= 5 && processed > scanStartCount && processed < scanTotal
             ? Double(scanTotal - processed) * elapsed / Double(processed - scanStartCount) : nil
+        if phase == .recovering || phase == .checking, let recheck = try? index?.recheckProgress() {
+            let now = ProcessInfo.processInfo.systemUptime
+            // A new recheck starts over, so measure its speed again.
+            if recheckStart == nil || recheck.done < recheckStart!.done { recheckStart = (recheck.done, now) }
+            fraction = RecheckEstimate.fraction(done: recheck.done, total: recheck.total)
+            remaining = RecheckEstimate.remaining(done: recheck.done, total: recheck.total,
+                                                  startDone: recheckStart!.done, elapsed: now - recheckStart!.time)
+        }
         do {
             try BrokerState(phase: phase, processed: processed, detail: detail,
                             fraction: fraction, secondsRemaining: remaining,

@@ -5,12 +5,15 @@ import SpaceTrailCore
 final class StatusMenu: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let openDashboard: (DashboardSection?) -> Void
+    private let requestQuit: () -> Void
     private weak var model: DashboardModel?
     private let storage = NSMenuItem(title: "Open Storage", action: #selector(showStorage), keyEquivalent: "")
     private let freeSpace = NSMenuItem()
     private let indexStatus = NSMenuItem()
 
-    init(model: DashboardModel, openDashboard: @escaping (DashboardSection?) -> Void) {
+    init(model: DashboardModel, openDashboard: @escaping (DashboardSection?) -> Void,
+         quit: @escaping () -> Void) {
+        requestQuit = quit
         self.model = model
         self.openDashboard = openDashboard
         super.init()
@@ -24,10 +27,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         let open = NSMenuItem(title: "Open SpaceTrail", action: #selector(showDashboard), keyEquivalent: "")
-        let quit = NSMenuItem(title: "Quit SpaceTrail", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // No shortcut: closing the app completely is meant to be deliberate.
+        let quit = NSMenuItem(title: "Quit Completely…", action: #selector(quitCompletely), keyEquivalent: "")
         open.target = self
         storage.target = self
-        quit.target = NSApp
+        quit.target = self
         freeSpace.isEnabled = false
         indexStatus.isEnabled = false
         for entry in [open, storage, .separator(), freeSpace, indexStatus, .separator(), quit] {
@@ -45,12 +49,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         freeSpace.title = space.map { "\(StorageStyle.size($0.available)) free" } ?? "Disk Usage Unavailable"
         storage.isEnabled = model?.diskAccess != nil
         if storage.isEnabled {
-            indexStatus.title = status(BrokerState.read(in: SpaceTrailPaths.support))
+            let state = BrokerState.read(in: SpaceTrailPaths.support)
+            indexStatus.title = status(state)
+            setHint(hint(state))
         } else {
             indexStatus.title = "Setup Required"
+            setHint(nil)
         }
     }
 
+    @objc private func quitCompletely() { requestQuit() }
     @objc private func showDashboard() { openDashboard(nil) }
     @objc private func showStorage() { openDashboard(.space) }
 
@@ -58,11 +66,24 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         switch state?.phase {
         case .preparing, .scanning, .finishing: return "Indexing…"
         case .compacting: return "Optimizing Index…"
-        case .recovering, .checking: return "Updating Index…"
-        case .monitoring: return state?.background == true ? "Automatic Updates" : "Updates While Open"
+        case .recovering, .checking: return state?.fraction.map { "Updating… \(Int($0 * 100))%" } ?? "Updating…"
+        case .monitoring: return "Up to Date"
         case .failed: return "Updates Paused"
         case nil: return "Index Offline"
         }
+    }
+
+    private func hint(_ state: BrokerState?) -> String? {
+        switch state?.phase {
+        case .recovering, .checking:
+            return state?.secondsRemaining.map(RecheckEstimate.remainingText) ?? "You can keep using your Mac"
+        case .failed: return "Open SpaceTrail for details"
+        default: return nil
+        }
+    }
+
+    private func setHint(_ text: String?) {
+        if #available(macOS 14.4, *) { indexStatus.subtitle = text }
     }
 
     private static let icon: NSImage = {

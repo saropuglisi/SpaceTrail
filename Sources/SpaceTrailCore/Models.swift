@@ -7,6 +7,7 @@ public enum SpaceTrailPaths {
     public static let agentExecutable = "Contents/MacOS/SpaceTrailBroker"
     public static let accessNotification = Notification.Name("io.spacetrail.access-changed")
     static let backgroundTakeoverNotification = Notification.Name("io.spacetrail.background-takeover")
+    public static let clearDeletedNotification = Notification.Name("io.spacetrail.clear-deleted")
     public static let reviewNotification = Notification.Name("io.spacetrail.review-index")
     public static let verifyPathsNotification = Notification.Name("io.spacetrail.verify-indexed-paths")
 

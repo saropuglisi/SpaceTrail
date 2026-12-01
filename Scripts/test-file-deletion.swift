@@ -15,8 +15,12 @@ enum FileDeletionTests {
         guard let fixtureRoot = SpaceTrailPaths.fixtureRoot, let home = SpaceTrailPaths.personalFolder else {
             preconditionFailure("Missing test path")
         }
+        // Cloud placeholders that cannot be materialized are unreadable folders, not a fatal scan error.
+        precondition(FilesystemFailure(path: "/cloud", code: EDEADLK).denied, "Dataless folders must be skipped")
+        verifyQuitProtection()
         let root = URL(fileURLWithPath: home.path, isDirectory: true)
         try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        try verifyRecheckProgress(support: fixture.appendingPathComponent("recheck"), manager: manager)
 
         let data = URL(fileURLWithPath: fixtureRoot, isDirectory: true)
         for url in [data.appendingPathComponent("System/Library/service"),
@@ -100,6 +104,46 @@ enum FileDeletionTests {
         precondition(manager.fileExists(atPath: moved.appendingPathComponent("other.txt").path))
         try checkFolderTrash(home: root, manager: manager)
         print("Verified protected paths, locked files, permission failures, deletion, replacement, and symbolic links.")
+    }
+
+    private static func verifyQuitProtection() {
+        for request in [QuitRequest.app, .dock] {
+            precondition(request.action(confirmed: false, hasMenuBarIcon: true) == .keepInMenuBar)
+            precondition(request.action(confirmed: false, hasMenuBarIcon: false) == .confirm)
+            precondition(request.action(confirmed: true, hasMenuBarIcon: true) == .quit)
+        }
+        // Shutdown, logout, macOS "Quit & Reopen" and updaters must never be held back.
+        precondition(QuitRequest.system.action(confirmed: false, hasMenuBarIcon: true) == .quit)
+        precondition(QuitRequest.system.action(confirmed: false, hasMenuBarIcon: false) == .quit)
+    }
+
+    private static func verifyRecheckProgress(support: URL, manager: FileManager) throws {
+        try manager.createDirectory(at: support, withIntermediateDirectories: true)
+        let sample = support.appendingPathComponent("sample.txt")
+        try Data("sample".utf8).write(to: sample)
+        let index = try IndexWriter(support: support)
+        try index.db.transaction("BEGIN IMMEDIATE") { try index.insert(snapshot(sample, kind: .file)) }
+        let none = try index.recheckProgress()
+        precondition(none == nil)
+
+        try index.scheduleRepair(EntryKey(tree: .data, path: VolumeTree.data.root))
+        try index.advanceRecheck(by: 1)
+        let saved = try IndexWriter(support: support).recheckProgress()
+        precondition(saved?.done == 1 && saved?.total == 1, "Recheck progress must survive a restart")
+        try index.finishRecheck()
+        let finished = try index.recheckProgress()
+        precondition(finished == nil)
+
+        precondition(RecheckEstimate.fraction(done: 42, total: 100) == 0.42)
+        precondition(RecheckEstimate.fraction(done: 500, total: 100) == 0.99)
+        precondition(RecheckEstimate.remaining(done: 300, total: 900, startDone: 100, elapsed: 100) == 300)
+        precondition(RecheckEstimate.remaining(done: 300, total: 900, startDone: 100, elapsed: 30) == nil)
+        precondition(RecheckEstimate.remaining(done: 100, total: 900, startDone: 100, elapsed: 100) == nil)
+        precondition(RecheckEstimate.remaining(done: 900, total: 900, startDone: 100, elapsed: 100) == nil)
+        precondition(RecheckEstimate.remainingText(90) == "A few minutes left")
+        precondition(RecheckEstimate.remainingText(22 * 60) == "About 20 minutes left")
+        precondition(RecheckEstimate.remainingText(65 * 60) == "About 1 hour left")
+        precondition(RecheckEstimate.remainingText(170 * 60) == "About 3 hours left")
     }
 
     private static func verifyHardLinkAllocation(in documents: URL, manager: FileManager) throws {

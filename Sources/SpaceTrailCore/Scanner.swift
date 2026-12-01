@@ -10,7 +10,8 @@ struct FilesystemFailure: LocalizedError {
     }
 
     var disappeared: Bool { code == ENOENT || code == ENOTDIR }
-    var denied: Bool { code == EACCES || code == EPERM }
+    // EDEADLK: a cloud placeholder (File Provider) that macOS cannot materialize for this process.
+    var denied: Bool { code == EACCES || code == EPERM || code == EDEADLK }
 }
 
 func diskStat(_ path: String) throws -> stat {
@@ -350,6 +351,7 @@ final class FileScanner {
             try index.scheduleRepair(key, mode: .remove)
         } else {
             if let previous {
+                try index.rememberIfEmptied(previous)
                 try index.deleteEntry(key, trackPeers: trackPeers)
                 try index.adjustAncestors(of: key, by: Totals() - previous.totals)
             }

@@ -155,6 +155,7 @@ final class DashboardModel {
     var folderOrder = [KeyPathComparator(\StorageEntry.diskBytes, order: .reverse)]
     var page = 0
     var rows: [StorageEntry] = []
+    private(set) var deletedItems: [DeletedItem] = []
     var folderInfo: StorageEntry?
     var hasMore = false
     var selection: Set<EntryKey> = []
@@ -403,7 +404,9 @@ final class DashboardModel {
                 var folder: StorageEntry?
                 if case .children(let key) = request.scope { folder = try reader.entry(key) }
                 let restored = Self.restoredEntries(in: page.rows, pending: pendingMoves, access: access)
-                return (page, folder, restored)
+                let deleted = request.scope == .search && request.page == 0
+                    ? try reader.deletedItems(matching: request.search) : []
+                return (page, folder, restored, deleted)
             }
             let result = try await withTaskCancellationHandler {
                 try await query.value
@@ -437,6 +440,7 @@ final class DashboardModel {
             }
             let currentRows = visibleRows.filter { !hidesRemovedEntry($0) }
             if rows != currentRows { rows = currentRows }
+            if deletedItems != result.3 { deletedItems = result.3 }
             if hasMore != result.0.hasMore { hasMore = result.0.hasMore }
             if similarNames != result.0.similarNames { similarNames = result.0.similarNames }
             if folderInfo != result.1 { folderInfo = result.1 }
@@ -523,6 +527,11 @@ final class DashboardModel {
             searchThumbnails = [:]
             preparedThumbnailSize = nil
         }
+    }
+
+    func clearDeletedHistory() {
+        deletedItems = []
+        post(SpaceTrailPaths.clearDeletedNotification)
     }
 
     func submitSearch() {
@@ -716,7 +725,9 @@ final class DashboardModel {
                     report.failures.append(.init(entry: entry, reason: error.localizedDescription))
                 }
             }
-            try? FileDeletion.recordRemovals(report.removed + report.missing, in: support)
+            try? FileDeletion.recordRemovals(report.removed + report.missing,
+                                             permanentlyRemoved: method == .permanent ? Set(report.removed.map(\.id)) : [],
+                                             in: support)
             return (report: report, before: before, maximumReleased: maximumReleased)
         }.value
         var report = result.report

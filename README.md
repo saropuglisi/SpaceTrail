@@ -103,6 +103,10 @@ flowchart LR
 
 On macOS the index lives in `~/Library/Application Support/SpaceTrail`. On Windows it lives in `%LOCALAPPDATA%\SpaceTrail`. The **≈** marker indicates an estimate and **≥** indicates a measured minimum. Shared storage affects how much space a deletion frees.
 
+## Deleted history (macOS)
+
+SpaceTrail remembers the name, last location, size, and deletion date of items that disappear from the Trash, and of files you permanently delete in the app. **Search Disk** lists matches under **Deleted**. File contents are not kept. Files removed outside the Trash by other apps are not recorded, and a name can be missed if the Trash is emptied before SpaceTrail has indexed it. Clear the history in **Settings › Indexing**.
+
 ## Tests
 
 After building for macOS, run the broker suite with Python 3.

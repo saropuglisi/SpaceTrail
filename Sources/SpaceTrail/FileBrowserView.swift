@@ -340,14 +340,25 @@ struct FileBrowserView: View {
                 ProgressView("Searching…")
                     .controlSize(.regular)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if global && model.rows.isEmpty && !model.deletedItems.isEmpty {
+                DeletedResultsView(items: model.deletedItems)
             } else if model.rows.isEmpty && (global ? searchReady : model.lastRequest == model.request) {
                 emptyState
             } else if model.rows.isEmpty {
                 ProgressView().controlSize(.small).accessibilityLabel("Loading Items")
-            } else if layout.wrappedValue == .grid {
-                grid
             } else {
-                table
+                VStack(spacing: 0) {
+                    if layout.wrappedValue == .grid {
+                        grid
+                    } else {
+                        table
+                    }
+                    if global, !model.deletedItems.isEmpty {
+                        Divider()
+                        DeletedResultsView(items: model.deletedItems)
+                            .frame(height: min(190, 34 + CGFloat(model.deletedItems.count) * 38))
+                    }
+                }
             }
         }
     }

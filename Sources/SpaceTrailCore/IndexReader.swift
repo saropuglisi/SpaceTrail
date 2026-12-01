@@ -35,6 +35,29 @@ public struct IndexReader: Sendable {
         }
     }
 
+    /// The most recently deleted items whose names contain every search word.
+    public func deletedItems(matching search: String, limit: Int = 50) throws -> [DeletedItem] {
+        let words = foldedName(String(search.prefix(512))).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty, let db = try database() else { return [] }
+        db.checkCancellation()
+        // An index written by an earlier version has no history yet.
+        guard try db.integer("SELECT count(*) FROM sqlite_schema WHERE name = 'deleted_files'") == 1 else { return [] }
+        let terms = words.map { _ in "instr(name_key, ?) > 0" }.joined(separator: " AND ")
+        var items: [DeletedItem] = []
+        try db.query("""
+            SELECT path, name, kind, size, deleted_at, inode FROM deleted_files WHERE \(terms)
+            ORDER BY deleted_at DESC, path LIMIT ?
+            """, words.map(SQLValue.text) + [.int(Int64(limit))]) { row in
+            guard let path = sqlText(row, 0), let name = sqlText(row, 1) else { return }
+            items.append(DeletedItem(path: path, name: name,
+                                     isFolder: sqlInt(row, 2) == Int64(EntryKind.directory.rawValue),
+                                     size: sqlInt(row, 3),
+                                     deletedAt: Date(timeIntervalSince1970: sqlReal(row, 4)),
+                                     inode: sqlInt(row, 5)))
+        }
+        return items
+    }
+
     public func mapPage(in folder: EntryKey, limit: Int) throws -> MapPage {
         guard let db = try database() else { return MapPage(contents: EntryPage(rows: [], hasMore: false), previews: [:]) }
         db.checkCancellation()

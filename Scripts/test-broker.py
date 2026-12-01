@@ -249,6 +249,7 @@ def verify(broker, base):
         wait(lambda: usage(physical) == [(0, 155_648, 6, 0)], "clone created after its source was measured")
         assert query("SELECT value FROM meta WHERE key = 'baselineAt'") == baseline
         assert query("SELECT count(*) FROM pending_repair") == [(0,)]
+        assert query("SELECT count(*) FROM meta WHERE key LIKE 'recheck%'") == [(0,)]
         assert query("PRAGMA quick_check") == [("ok",)]
         assert query("""
             SELECT e.path FROM indexed_entries e
@@ -306,6 +307,87 @@ def verify(broker, base):
         assert query("SELECT count(*) FROM name_fts WHERE name_fts MATCH 'sha AND har AND red AND qco'") == [(0,)]
     finally:
         hidden.chmod(0o700)
+        stop(process)
+
+
+def verify_deleted(broker, base):
+    root = base / "root"
+    support = base / "index"
+    trash = root / ".Trash"
+    (trash / "folder").mkdir(parents=True)
+    support.mkdir()
+    for name in ["gone.txt", "back.txt", "offline.txt", "folder/inner.txt"]:
+        (trash / name).write_bytes(b"abc")
+    outside = root / "outside.txt"
+    outside.write_bytes(b"abc")
+    permanent = root / "permanent.txt"
+    permanent.write_bytes(b"abcd")
+    db = support / "index.sqlite"
+    environment = dict(os.environ, SPACETRAIL_ROOT=str(root), SPACETRAIL_SUPPORT=str(support))
+
+    def query(sql, parameters=()):
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as connection:
+            expose_paths(connection)
+            return connection.execute(sql, parameters).fetchall()
+
+    def indexed(path):
+        return query("SELECT 1 FROM indexed_entries WHERE path = ?", (str(path),))
+
+    def deleted():
+        return [name for (name,) in query("SELECT name FROM deleted_files ORDER BY name")]
+
+    def wait(condition, description):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            try:
+                if condition():
+                    return
+            except (sqlite3.Error, FileNotFoundError):
+                pass
+            time.sleep(0.15)
+        rows = query("SELECT * FROM deleted_files")
+        raise AssertionError(f"{description}: {rows}")
+
+    def monitoring(process):
+        state = json.loads((support / "broker.json").read_text())
+        return state["pid"] == process.pid and state["phase"] == "monitoring"
+
+    def stop(process):
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+    process = subprocess.Popen([broker], env=environment)
+    try:
+        wait(lambda: monitoring(process), "first scan with a Trash folder")
+        assert deleted() == []
+        (trash / "gone.txt").unlink()
+        (trash / "folder" / "inner.txt").unlink()
+        (trash / "folder").rmdir()
+        (trash / "back.txt").rename(root / "back.txt")
+        outside.unlink()
+        wait(lambda: deleted() == ["folder", "gone.txt", "inner.txt"], "record emptied Trash")
+        wait(lambda: indexed(root / "back.txt") and not indexed(outside)
+             and not indexed(trash / "back.txt"), "apply restore and ordinary deletion")
+        assert deleted() == ["folder", "gone.txt", "inner.txt"]
+        assert query("SELECT path, size FROM deleted_files WHERE name = 'gone.txt'") == [(str(trash / "gone.txt"), 3)]
+
+        # A confirmed permanent deletion is remembered even outside the Trash.
+        (tree, inode, created, modified), = query(
+            "SELECT tree, inode, created, modified FROM indexed_entries WHERE path = ?", (str(permanent),))
+        record = {"key": {"tree": tree, "path": str(permanent)}, "inode": inode,
+                  "created": created - 978_307_200, "modified": modified - 978_307_200,
+                  "permanent": True, "size": 4}
+        stop(process)
+        permanent.unlink()
+        (trash / "offline.txt").unlink()
+        removals = support / "removed-files"
+        removals.mkdir(exist_ok=True)
+        (removals / "permanent.json").write_text(json.dumps([record]))
+        process = subprocess.Popen([broker], env=environment)
+        wait(lambda: deleted() == ["folder", "gone.txt", "inner.txt", "offline.txt", "permanent.txt"],
+             "record offline and in-app deletions")
+    finally:
         stop(process)
 
 
@@ -429,6 +511,9 @@ def verify_migration(broker, root, support, environment, version):
             );
             INSERT INTO name_fts(name_fts) VALUES ('rebuild');
             """)
+        (schema,) = connection.execute("SELECT sql FROM modern.sqlite_schema WHERE name = 'deleted_files'").fetchone()
+        connection.execute(schema)
+        connection.execute("INSERT INTO main.deleted_files VALUES (0, '/old', 1, 'old', 'old', 0, 1, 1)")
         connection.execute("INSERT OR REPLACE INTO samples VALUES (?, ?, ?, ?)", sample)
         connection.commit()
         baseline = connection.execute("SELECT value FROM meta WHERE key='baselineAt'").fetchone()
@@ -462,6 +547,7 @@ def verify_migration(broker, root, support, environment, version):
             assert connection.execute("PRAGMA user_version").fetchone() == (2,)
             assert connection.execute("SELECT value FROM meta WHERE key='baselineAt'").fetchone() == baseline
             assert connection.execute("SELECT * FROM samples WHERE date=?", sample[:1]).fetchone() == sample
+            assert connection.execute("SELECT path FROM deleted_files").fetchall() == [("/old",)]
             assert connection.execute("""
                 SELECT e.rowid, e.path FROM name_fts JOIN indexed_entries e ON e.rowid=name_fts.rowid
                 WHERE name_fts MATCH ? ORDER BY e.rowid
@@ -522,6 +608,8 @@ if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else default
     with tempfile.TemporaryDirectory(prefix="spacetrail-test-") as directory:
         verify(executable, Path(directory).resolve())
+    with tempfile.TemporaryDirectory(prefix="spacetrail-deleted-") as directory:
+        verify_deleted(executable, Path(directory).resolve())
     with tempfile.TemporaryDirectory(prefix="spacetrail-resume-") as directory:
         verify_resume(executable, Path(directory).resolve())
-    print("Verified scanning, search, APFS clones, Finder-style moves to Trash, confirmed removal recovery, FSEvents, resumption, and SQLite migration.")
+    print("Verified scanning, search, APFS clones, Finder-style moves to Trash, confirmed removal recovery, deleted history, FSEvents, resumption, and SQLite migration.")

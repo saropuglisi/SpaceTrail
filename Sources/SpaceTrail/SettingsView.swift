@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var showingAccess = false
     @State private var previewAccessError: String?
     @State private var showingPreviewAccessError = false
+    @State private var confirmingHistoryClear = false
 
     var body: some View {
         Form {
@@ -57,6 +58,13 @@ struct SettingsView: View {
                     }
                 }
                 if model.diskAccess != nil {
+                    Button("Clear Deleted History…") { confirmingHistoryClear = true }
+                        .disabled(model.state == nil)
+                        .confirmationDialog("Clear deleted history?", isPresented: $confirmingHistoryClear) {
+                            Button("Clear History", role: .destructive) { model.clearDeletedHistory() }
+                        } message: {
+                            Text("SpaceTrail will forget the names of deleted files. This cannot be undone.")
+                        }
                     Button("Check Now") { model.requestCheck() }
                         .disabled(model.state?.phase == .checking || model.state?.phase == .scanning)
                 }

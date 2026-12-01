@@ -155,6 +155,9 @@ enum IndexMigration {
                 SELECT inode, created, bucket, entry_id, delta, allocated, observed FROM legacy.storage_growth ORDER BY id
                 """)
         }
+        if try db.integer("SELECT count(*) FROM legacy.sqlite_schema WHERE name = 'deleted_files'") == 1 {
+            try db.run("INSERT INTO main.deleted_files SELECT * FROM legacy.deleted_files")
+        }
         // The staging copy preserves entry rowids, including those referenced by measurements.
         for table in FootprintIndex.tables {
             if try db.integer("SELECT count(*) FROM legacy.sqlite_schema WHERE name = ?", [.text(table)]) == 1 {

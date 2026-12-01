@@ -6,8 +6,13 @@ struct IndexedFileRemoval: Codable {
     let inode: Int64
     let created: Date
     let modified: Date
+    // Optional so records written by earlier versions still decode.
+    let permanent: Bool?
+    let size: Int64?
 
-    init(_ entry: StorageEntry) {
+    init(_ entry: StorageEntry, permanent: Bool = false) {
+        self.permanent = permanent
+        size = entry.logical
         key = entry.id
         inode = entry.inode
         created = entry.created
@@ -124,8 +129,11 @@ public enum FileDeletion {
     }
 
     /// Report files the foreground app verified as removed so the broker can update saved rows.
-    public static func recordRemovals(_ entries: [StorageEntry], in support: URL) throws {
-        let removed = entries.filter(canRemove).map(IndexedFileRemoval.init)
+    public static func recordRemovals(_ entries: [StorageEntry], permanentlyRemoved: Set<EntryKey> = [],
+                                      in support: URL) throws {
+        let removed = entries.filter(canRemove).map {
+            IndexedFileRemoval($0, permanent: permanentlyRemoved.contains($0.id))
+        }
         guard !removed.isEmpty else { return }
         let directory = IndexedFileRemoval.directory(in: support)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
