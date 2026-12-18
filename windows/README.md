@@ -52,3 +52,16 @@ cargo test --locked --manifest-path windows/Cargo.toml
 ```
 
 The tests cover name, format, and size filtering, growth, moves to the Recycle Bin, removals during broker downtime, and restart recovery. On Windows, the watcher uses the system directory-change APIs through `notify`. The broker reads individual changed paths, updates the compact index in SQLite transactions, and reconciles folders in batches after a restart or missed events. The desktop window reads saved results independently.
+
+## Verify the installer
+
+From your download folder, run this PowerShell command and compare the SHA-256 hash for your installer with the corresponding value from [preview v0.5.0](https://github.com/saropuglisi/SpaceTrail/releases/tag/windows-v0.5.0).
+
+```powershell
+Get-FileHash -Algorithm SHA256 -Path .\SpaceTrail-Setup-*.exe | Format-List Path, Hash
+```
+
+| Installer | SHA-256 |
+| --- | --- |
+| SpaceTrail-Setup-x64.exe | `cdab0e74cef51e1c2f9bb84ebef0683875dae24d5116dc2ca01feea90e364b9c` |
+| SpaceTrail-Setup-arm64.exe | `6653dac3c0cac2d65833b324e22521c1c6ff8d3341e882e937cf8707b3b2835d` |
